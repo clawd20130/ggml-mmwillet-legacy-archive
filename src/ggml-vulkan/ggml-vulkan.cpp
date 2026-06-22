@@ -214,6 +214,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_repeat_f32;
     vk_pipeline pipeline_cpy_f32_f32, pipeline_cpy_f32_f16, pipeline_cpy_f16_f16;
     vk_pipeline pipeline_contig_cpy_f32_f32, pipeline_contig_cpy_f32_f16, pipeline_contig_cpy_f16_f16;
+    vk_pipeline pipeline_transpose_cont_2d_f32;
     vk_pipeline pipeline_norm_f32;
     vk_pipeline pipeline_group_norm_f32;
     vk_pipeline pipeline_rms_norm_f32;
@@ -1585,6 +1586,7 @@ static void ggml_vk_load_shaders(vk_device& device) {
     ggml_vk_create_pipeline(device, device->pipeline_contig_cpy_f32_f32, "contig_cpy_f32_f32", contig_cpy_f32_f32_len, contig_cpy_f32_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_contig_cpy_f32_f16, "contig_cpy_f32_f16", contig_cpy_f32_f16_len, contig_cpy_f32_f16_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_contig_cpy_f16_f16, "contig_cpy_f16_f16", contig_cpy_f16_f16_len, contig_cpy_f16_f16_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_transpose_cont_2d_f32, "transpose_cont_2d_f32", transpose_cont_2d_f32_len, transpose_cont_2d_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {16, 16, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_add_f32, "add_f32", add_f32_len, add_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {0}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_add_f32_norepeat, "add_f32_norepeat", add_f32_len, add_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {1}, 1);
@@ -4833,7 +4835,105 @@ static void ggml_vk_repeat(ggml_backend_vk_context * ctx, vk_context& subctx, co
     }, dryrun);
 }
 
+static bool ggml_vk_can_transpose_cont_2d_f32(const ggml_tensor * src0, const ggml_tensor * dst) {
+    static const bool disabled = std::getenv("GGML_VK_DISABLE_TRANSPOSE_CONT_2D") != nullptr;
+    if (disabled) {
+        return false;
+    }
+    if (dst->op != GGML_OP_CONT || src0->op != GGML_OP_TRANSPOSE) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+    if (src0->ne[0] != dst->ne[0] || src0->ne[1] != dst->ne[1]) {
+        return false;
+    }
+    if (src0->ne[0] <= 0 || src0->ne[1] <= 0 ||
+        src0->ne[0] > UINT32_MAX || src0->ne[1] > UINT32_MAX) {
+        return false;
+    }
+
+    const size_t type_size = sizeof(float);
+    if (src0->nb[1] != type_size || src0->nb[0] != type_size * (size_t)src0->ne[1]) {
+        return false;
+    }
+    if (dst->nb[0] != type_size || dst->nb[1] != type_size * (size_t)dst->ne[0]) {
+        return false;
+    }
+    return true;
+}
+
+static void ggml_vk_transpose_cont_2d_f32(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst, bool dryrun = false) {
+    vk_pipeline pipeline = ctx->device->pipeline_transpose_cont_2d_f32;
+    if (dryrun) {
+        ggml_pipeline_request_descriptor_sets(ctx->device, pipeline, 1);
+        return;
+    }
+
+    GGML_ASSERT(src0->buffer != nullptr);
+    GGML_ASSERT(dst->buffer != nullptr);
+
+    ggml_backend_vk_buffer_context * dst_buf_ctx = (ggml_backend_vk_buffer_context *)dst->buffer->context;
+    ggml_backend_vk_buffer_context * src0_buf_ctx = (ggml_backend_vk_buffer_context *)src0->buffer->context;
+
+    vk_buffer d_X = nullptr;
+    size_t x_buf_offset = 0;
+    bool src0_uma = false;
+
+    if (ctx->device->uma) {
+        ggml_vk_host_get(ctx->device, src0->data, d_X, x_buf_offset);
+        src0_uma = d_X != nullptr;
+    }
+    if (!src0_uma) {
+        d_X = src0_buf_ctx->dev_buffer;
+        x_buf_offset = vk_tensor_offset(src0) + src0->view_offs;
+    }
+
+    vk_buffer d_D = dst_buf_ctx->dev_buffer;
+    const uint64_t full_dst_offset = vk_tensor_offset(dst) + dst->view_offs;
+    const uint64_t alignment = ctx->device->properties.limits.minStorageBufferOffsetAlignment;
+    const uint64_t d_buf_offset = (full_dst_offset / alignment) * alignment;
+    const uint32_t d_offset = (uint32_t)((full_dst_offset - d_buf_offset) / sizeof(float));
+
+    GGML_ASSERT(d_X != nullptr);
+    GGML_ASSERT(d_D != nullptr);
+
+    uint64_t x_sz = ggml_nbytes(src0);
+    uint64_t d_sz = ggml_nbytes(dst);
+    if (x_buf_offset + x_sz >= d_X->size) {
+        x_sz = VK_WHOLE_SIZE;
+    }
+    if (d_buf_offset + d_sz >= d_D->size) {
+        d_sz = VK_WHOLE_SIZE;
+    }
+
+    const vk_op_unary_push_constants pc = {
+        (uint32_t)ggml_nelements(dst),
+        (uint32_t)src0->ne[0], (uint32_t)src0->ne[1], 1, 1,
+        (uint32_t)(src0->nb[0] / sizeof(float)), (uint32_t)(src0->nb[1] / sizeof(float)), 0, 0,
+        (uint32_t) dst->ne[0], (uint32_t) dst->ne[1], 1, 1,
+        (uint32_t)( dst->nb[0] / sizeof(float)), (uint32_t)( dst->nb[1] / sizeof(float)), 0, 0,
+        d_offset,
+        0.0f, 0.0f,
+    };
+
+    ggml_vk_sync_buffers(subctx);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        { vk_subbuffer{ d_X, x_buf_offset, x_sz }, vk_subbuffer{ d_D, d_buf_offset, d_sz } },
+        sizeof(vk_op_unary_push_constants), &pc,
+        { (uint32_t)src0->ne[1], (uint32_t)src0->ne[0], 1 });
+}
+
 static void ggml_vk_cpy(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst, bool dryrun = false) {
+    if (ggml_vk_can_transpose_cont_2d_f32(src0, dst)) {
+        ggml_vk_transpose_cont_2d_f32(ctx, subctx, src0, dst, dryrun);
+        return;
+    }
+
     const uint32_t src0_type_size = ggml_type_size(src0->type);
     const uint32_t dst_type_size = ggml_type_size(dst->type);
     const uint32_t d_offset = ((vk_tensor_offset(dst) + dst->view_offs) % ctx->device->properties.limits.minStorageBufferOffsetAlignment) / dst_type_size;
