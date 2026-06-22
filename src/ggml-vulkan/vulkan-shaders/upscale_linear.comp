@@ -1,0 +1,49 @@
+#version 450
+
+#include "types.comp"
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout (push_constant) uniform parameter
+{
+    uint ne; uint d_offset;
+    uint nb00; uint nb01; uint nb02; uint nb03;
+    uint ne00; uint ne10; uint ne11; uint ne12; uint ne13;
+    float sf0; float hsf0; uint sf; uint hsf;
+} p;
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
+layout (binding = 1) writeonly buffer D {D_TYPE data_d[];};
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.z * 262144 + gl_GlobalInvocationID.y * 512 + gl_GlobalInvocationID.x;
+
+    if (idx >= p.ne) {
+        return;
+    }
+
+    const uint i10 = idx % p.ne10;
+    const uint i11 = (idx / p.ne10) % p.ne11;
+    const uint i12 = (idx / (p.ne10 * p.ne11)) % p.ne12;
+    const uint i13 = (idx / (p.ne10 * p.ne11 * p.ne12)) % p.ne13;
+    const uint src_base = i13 * p.nb03 + i12 * p.nb02 + i11 * p.nb01;
+
+    FLOAT_TYPE result;
+    if (i10 < p.hsf) {
+        result = FLOAT_TYPE(data_a[src_base]);
+    } else if (i10 >= p.ne10 - p.hsf) {
+        result = FLOAT_TYPE(data_a[src_base + (p.ne00 - 1) * p.nb00]);
+    } else {
+        const uint i00 = uint((float(i10) - p.hsf0) / p.sf0);
+        const FLOAT_TYPE base = FLOAT_TYPE(data_a[src_base + i00 * p.nb00]);
+        const FLOAT_TYPE top = FLOAT_TYPE(data_a[src_base + (i00 + 1) * p.nb00]);
+        const FLOAT_TYPE diff_adj = (top - base) / FLOAT_TYPE(p.sf0);
+        const FLOAT_TYPE adj = FLOAT_TYPE((i10 - p.hsf) % p.sf) * diff_adj + (diff_adj / FLOAT_TYPE(2.0));
+        result = base + adj;
+    }
+
+    data_d[p.d_offset + idx] = D_TYPE(result);
+}

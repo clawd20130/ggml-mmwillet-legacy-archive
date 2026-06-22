@@ -26,27 +26,27 @@ layout (binding = 0) readonly buffer X {A_TYPE data_a[];};
 layout (binding = 1) writeonly buffer D {D_TYPE data_d[];};
 
 void main() {
-    const uint i = gl_GlobalInvocationID.x;
-    if (i >= p.pelements) {
+    const uint col = gl_GlobalInvocationID.x;
+    const uint row = gl_GlobalInvocationID.y;
+    const uint batch = gl_GlobalInvocationID.z;
+    if (col >= p.CHW || row >= p.OW * p.OH) {
         return;
     }
 
-    const uint ksize = p.OW * (p.KH > 1 ? p.KW : 1);
-    const uint kx = i / ksize;
-    const uint kd = kx * ksize;
-    const uint ky = (i - kd) / p.OW;
-    const uint ix = i % p.OW;
-
-    const uint oh = gl_GlobalInvocationID.y;
-    const uint batch = gl_GlobalInvocationID.z / p.IC;
-    const uint ic = gl_GlobalInvocationID.z % p.IC;
+    const uint kernel = p.KW * p.KH;
+    const uint ic = col / kernel;
+    const uint kernel_index = col - ic * kernel;
+    const uint ky = kernel_index / p.KW;
+    const uint kx = kernel_index - ky * p.KW;
+    const uint oh = row / p.OW;
+    const uint ix = row - oh * p.OW;
 
     const uint iiw = ix * p.s0 + kx * p.d0 - p.p0;
     const uint iih = oh * p.s1 + ky * p.d1 - p.p1;
 
     const uint offset_dst =
         ((batch * p.OH + oh) * p.OW + ix) * p.CHW +
-        (ic * (p.KW * p.KH) + ky * p.KW + kx);
+        col;
 
     if (iih < 0 || iih >= p.IH || iiw < 0 || iiw >= p.IW) {
         data_d[offset_dst] = D_TYPE(0.0f);

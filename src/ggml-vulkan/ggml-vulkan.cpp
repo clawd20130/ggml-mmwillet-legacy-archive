@@ -7,6 +7,7 @@
 #include <vulkan/vulkan.hpp>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -25,6 +26,7 @@
 
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
+#include "ggml-cpu.h"
 
 #include "ggml-vulkan-shaders.hpp"
 
@@ -198,7 +200,12 @@ struct vk_device_struct {
     vk_pipeline pipeline_div_f32, pipeline_div_f32_norepeat;
     vk_pipeline pipeline_concat_f32, pipeline_concat_f16, pipeline_concat_i32;
     vk_pipeline pipeline_upscale_f32;
+    vk_pipeline pipeline_upscale_linear_f32;
     vk_pipeline pipeline_scale_f32;
+    vk_pipeline pipeline_round_f32;
+    vk_pipeline pipeline_reciprocal_f32;
+    vk_pipeline pipeline_mod_f32;
+    vk_pipeline pipeline_cumsum_f32;
     vk_pipeline pipeline_sqr_f32;
     vk_pipeline pipeline_sin_f32;
     vk_pipeline pipeline_cos_f32;
@@ -214,6 +221,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_gelu_quick_f32;
     vk_pipeline pipeline_silu_f32;
     vk_pipeline pipeline_relu_f32;
+    vk_pipeline pipeline_step_f32;
+    vk_pipeline pipeline_exp_f32;
+    vk_pipeline pipeline_sigmoid_f32;
     vk_pipeline pipeline_leaky_relu_f32;
     vk_pipeline pipeline_tanh_f32;
     vk_pipeline pipeline_diag_mask_inf_f32;
@@ -226,6 +236,16 @@ struct vk_device_struct {
     vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
     vk_pipeline pipeline_timestep_embedding_f32;
     vk_pipeline pipeline_pool2d_f32;
+    vk_pipeline pipeline_conv_transpose_1d_f32;
+    vk_pipeline pipeline_conv_transpose_1d_f16_f32;
+    vk_pipeline pipeline_stft_f32;
+    vk_pipeline pipeline_aa_stft_f32;
+    vk_pipeline pipeline_istft_f32;
+    vk_pipeline pipeline_aa_istft_f32;
+    vk_pipeline pipeline_kokoro_lstm_scan_f32;
+    vk_pipeline pipeline_kokoro_conv_1d_f32;
+    vk_pipeline pipeline_kokoro_snake_1d_t_f32;
+    vk_pipeline pipeline_kokoro_adain_snake_1d_t_f32;
 
     std::unordered_map<std::string, vk_pipeline_ref> pipelines;
     std::unordered_map<std::string, uint64_t> pipeline_descriptor_set_requirements;
@@ -442,6 +462,112 @@ struct vk_op_upscale_push_constants {
     uint32_t nb00; uint32_t nb01; uint32_t nb02; uint32_t nb03;
     uint32_t ne10; uint32_t ne11; uint32_t ne12; uint32_t ne13;
     float sf0; float sf1; float sf2; float sf3;
+};
+
+struct vk_op_upscale_linear_push_constants {
+    uint32_t ne; uint32_t d_offset;
+    uint32_t nb00; uint32_t nb01; uint32_t nb02; uint32_t nb03;
+    uint32_t ne00; uint32_t ne10; uint32_t ne11; uint32_t ne12; uint32_t ne13;
+    float sf0; float hsf0; uint32_t sf; uint32_t hsf;
+};
+
+struct vk_op_conv_transpose_1d_push_constants {
+    uint32_t Cout;
+    uint32_t Cin;
+    uint32_t K;
+    uint32_t L;
+    uint32_t T;
+    uint32_t nb01;
+    uint32_t nb02;
+    uint32_t nb11;
+    uint32_t nb1;
+    int32_t s0;
+    int32_t p0;
+    uint32_t g0;
+};
+
+struct vk_op_stft_push_constants {
+    uint32_t ne;
+    uint32_t n_fft;
+    uint32_t hop;
+    uint32_t src0_ne0; uint32_t src0_ne1;
+    uint32_t src0_nb0; uint32_t src0_nb1;
+    uint32_t src1_nb0;
+    uint32_t dst_ne0; uint32_t dst_ne1; uint32_t dst_ne2; uint32_t dst_ne3;
+    uint32_t dst_nb0; uint32_t dst_nb1; uint32_t dst_nb2; uint32_t dst_nb3;
+};
+
+struct vk_op_istft_push_constants {
+    uint32_t ne;
+    uint32_t n_fft;
+    uint32_t hop;
+    uint32_t src0_ne0; uint32_t src0_ne1; uint32_t src0_ne2; uint32_t src0_ne3;
+    uint32_t src0_nb0; uint32_t src0_nb1; uint32_t src0_nb2; uint32_t src0_nb3;
+    uint32_t src1_nb0;
+    uint32_t dst_ne0; uint32_t dst_ne1;
+    uint32_t dst_nb0; uint32_t dst_nb1;
+};
+
+struct vk_op_kokoro_lstm_scan_push_constants {
+    uint32_t hidden;
+    uint32_t sequence;
+    uint32_t reversed;
+    uint32_t input_nb1;
+    uint32_t weight_nb1;
+    uint32_t dst_nb1;
+};
+
+struct vk_op_kokoro_conv_1d_push_constants {
+    uint32_t output_length;
+    uint32_t out_channels;
+    uint32_t in_channels;
+    uint32_t batch;
+    uint32_t kernel;
+    uint32_t input_length;
+    int32_t s0;
+    int32_t p0;
+    int32_t d0;
+    uint32_t input_nb0;
+    uint32_t input_nb1;
+    uint32_t input_nb2;
+    uint32_t weight_nb1;
+    uint32_t weight_nb2;
+    uint32_t dst_nb1;
+    uint32_t dst_nb2;
+};
+
+struct vk_op_kokoro_snake_1d_t_push_constants {
+    uint32_t length;
+    uint32_t channels;
+    uint32_t batch;
+    uint32_t input_nb0;
+    uint32_t input_nb1;
+    uint32_t input_nb2;
+    uint32_t alpha_ne0;
+    uint32_t alpha_ne1;
+    uint32_t alpha_nb0;
+    uint32_t alpha_nb1;
+};
+
+struct vk_op_kokoro_adain_snake_1d_t_push_constants {
+    uint32_t length;
+    uint32_t channels;
+    uint32_t batch;
+    uint32_t input_nb0;
+    uint32_t input_nb1;
+    uint32_t input_nb2;
+    uint32_t alpha_ne0;
+    uint32_t alpha_ne1;
+    uint32_t alpha_nb0;
+    uint32_t alpha_nb1;
+    uint32_t gamma_ne0;
+    uint32_t gamma_ne1;
+    uint32_t gamma_nb0;
+    uint32_t gamma_nb1;
+    uint32_t beta_ne0;
+    uint32_t beta_ne1;
+    uint32_t beta_nb0;
+    uint32_t beta_nb1;
 };
 
 struct vk_context_struct {
@@ -1477,8 +1603,13 @@ static void ggml_vk_load_shaders(vk_device& device) {
     ggml_vk_create_pipeline(device, device->pipeline_concat_i32, "concat_i32", concat_i32_len, concat_i32_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_upscale_f32, "upscale_f32", upscale_f32_len, upscale_f32_data, "main", 2, sizeof(vk_op_upscale_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_upscale_linear_f32, "upscale_linear_f32", upscale_linear_f32_len, upscale_linear_f32_data, "main", 2, sizeof(vk_op_upscale_linear_push_constants), {512, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_scale_f32, "scale_f32", scale_f32_len, scale_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_round_f32, "round_f32", round_f32_len, round_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_reciprocal_f32, "reciprocal_f32", reciprocal_f32_len, reciprocal_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_mod_f32, "mod_f32", mod_f32_len, mod_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_cumsum_f32, "cumsum_f32", cumsum_f32_len, cumsum_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_sqr_f32, "sqr_f32", sqr_f32_len, sqr_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_sin_f32, "sin_f32", sin_f32_len, sin_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
@@ -1494,6 +1625,9 @@ static void ggml_vk_load_shaders(vk_device& device) {
     ggml_vk_create_pipeline(device, device->pipeline_gelu_quick_f32, "gelu_quick_f32", gelu_quick_f32_len, gelu_quick_f32_data, "main", 2, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_silu_f32, "silu_f32", silu_f32_len, silu_f32_data, "main", 2, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_relu_f32, "relu_f32", relu_f32_len, relu_f32_data, "main", 2, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_step_f32, "step_f32", step_f32_len, step_f32_data, "main", 2, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_exp_f32, "exp_f32", exp_f32_len, exp_f32_data, "main", 2, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_sigmoid_f32, "sigmoid_f32", sigmoid_f32_len, sigmoid_f32_data, "main", 2, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_leaky_relu_f32, "leaky_relu_f32", leaky_relu_f32_len, leaky_relu_f32_data, "main", 2, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_tanh_f32, "tanh_f32", tanh_f32_len, tanh_f32_data, "main", 2, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
 
@@ -1520,6 +1654,17 @@ static void ggml_vk_load_shaders(vk_device& device) {
     ggml_vk_create_pipeline(device, device->pipeline_timestep_embedding_f32, "timestep_embedding_f32", timestep_embedding_f32_len, timestep_embedding_f32_data, "main", 2, sizeof(vk_op_timestep_embedding_push_constants), {256, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_pool2d_f32, "pool2d_f32", pool2d_f32_len, pool2d_f32_data, "main", 2, sizeof(vk_op_pool2d_push_constants), {512, 1, 1}, {}, 1);
+
+    ggml_vk_create_pipeline(device, device->pipeline_conv_transpose_1d_f32, "conv_transpose_1d_f32", conv_transpose_1d_f32_len, conv_transpose_1d_f32_data, "main", 3, sizeof(vk_op_conv_transpose_1d_push_constants), {128, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_conv_transpose_1d_f16_f32, "conv_transpose_1d_f16_f32", conv_transpose_1d_f16_f32_len, conv_transpose_1d_f16_f32_data, "main", 3, sizeof(vk_op_conv_transpose_1d_push_constants), {128, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_stft_f32, "stft_f32", stft_f32_len, stft_f32_data, "main", 3, sizeof(vk_op_stft_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_aa_stft_f32, "aa_stft_f32", aa_stft_f32_len, aa_stft_f32_data, "main", 3, sizeof(vk_op_stft_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_istft_f32, "istft_f32", istft_f32_len, istft_f32_data, "main", 3, sizeof(vk_op_istft_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_aa_istft_f32, "aa_istft_f32", aa_istft_f32_len, aa_istft_f32_data, "main", 3, sizeof(vk_op_istft_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_kokoro_lstm_scan_f32, "kokoro_lstm_scan_f32", kokoro_lstm_scan_f32_len, kokoro_lstm_scan_f32_data, "main", 6, sizeof(vk_op_kokoro_lstm_scan_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_kokoro_conv_1d_f32, "kokoro_conv_1d_f32", kokoro_conv_1d_f32_len, kokoro_conv_1d_f32_data, "main", 3, sizeof(vk_op_kokoro_conv_1d_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_kokoro_snake_1d_t_f32, "kokoro_snake_1d_t_f32", kokoro_snake_1d_t_f32_len, kokoro_snake_1d_t_f32_data, "main", 3, sizeof(vk_op_kokoro_snake_1d_t_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_kokoro_adain_snake_1d_t_f32, "kokoro_adain_snake_1d_t_f32", kokoro_adain_snake_1d_t_f32_len, kokoro_adain_snake_1d_t_f32_data, "main", 5, sizeof(vk_op_kokoro_adain_snake_1d_t_push_constants), {256, 1, 1}, {}, 1);
 
     for (auto &c : compiles) {
         c.wait();
@@ -3842,9 +3987,34 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
             return ctx->device->pipeline_upscale_f32;
         }
         return nullptr;
+    case GGML_OP_UPSCALE_LINEAR:
+        if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_upscale_linear_f32;
+        }
+        return nullptr;
     case GGML_OP_SCALE:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
             return ctx->device->pipeline_scale_f32;
+        }
+        return nullptr;
+    case GGML_OP_ROUND:
+        if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_round_f32;
+        }
+        return nullptr;
+    case GGML_OP_RECIPROCAL:
+        if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_reciprocal_f32;
+        }
+        return nullptr;
+    case GGML_OP_MOD:
+        if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_mod_f32;
+        }
+        return nullptr;
+    case GGML_OP_CUMSUM:
+        if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_cumsum_f32;
         }
         return nullptr;
     case GGML_OP_SQR:
@@ -3916,6 +4086,21 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
             case GGML_UNARY_OP_RELU:
                 if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
                     return ctx->device->pipeline_relu_f32;
+                }
+                break;
+            case GGML_UNARY_OP_STEP:
+                if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+                    return ctx->device->pipeline_step_f32;
+                }
+                break;
+            case GGML_UNARY_OP_EXP:
+                if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+                    return ctx->device->pipeline_exp_f32;
+                }
+                break;
+            case GGML_UNARY_OP_SIGMOID:
+                if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+                    return ctx->device->pipeline_sigmoid_f32;
                 }
                 break;
             case GGML_UNARY_OP_TANH:
@@ -3997,6 +4182,34 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
             return ctx->device->pipeline_leaky_relu_f32;
         }
         return nullptr;
+    case GGML_OP_CONV_TRANSPOSE_1D:
+        if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_conv_transpose_1d_f32;
+        }
+        if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_conv_transpose_1d_f16_f32;
+        }
+        return nullptr;
+    case GGML_OP_STFT:
+        if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_stft_f32;
+        }
+        return nullptr;
+    case GGML_OP_AA_STFT:
+        if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_aa_stft_f32;
+        }
+        return nullptr;
+    case GGML_OP_ISTFT:
+        if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_istft_f32;
+        }
+        return nullptr;
+    case GGML_OP_AA_ISTFT:
+        if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            return ctx->device->pipeline_aa_istft_f32;
+        }
+        return nullptr;
     default:
         return nullptr;
     }
@@ -4013,12 +4226,22 @@ static bool ggml_vk_op_supports_incontiguous(ggml_op op) {
     case GGML_OP_DIV:
     case GGML_OP_CONCAT:
     case GGML_OP_UPSCALE:
+    case GGML_OP_UPSCALE_LINEAR:
+    case GGML_OP_ROUND:
+    case GGML_OP_RECIPROCAL:
+    case GGML_OP_MOD:
+    case GGML_OP_CUMSUM:
     case GGML_OP_SQR:
     case GGML_OP_SIN:
     case GGML_OP_COS:
     case GGML_OP_CLAMP:
     case GGML_OP_PAD:
     case GGML_OP_REPEAT:
+    case GGML_OP_CONV_TRANSPOSE_1D:
+    case GGML_OP_STFT:
+    case GGML_OP_AA_STFT:
+    case GGML_OP_ISTFT:
+    case GGML_OP_AA_ISTFT:
         return true;
     default:
         return false;
@@ -4213,7 +4436,7 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
 
             const uint32_t batch = src1->ne[is_2D ? 3 : 2];
 
-            elements = { OW * KW * KH, OH, batch * IC };
+            elements = { IC * KW * KH, OW * OH, batch };
         } break;
     case GGML_OP_TIMESTEP_EMBEDDING:
         {
@@ -4229,6 +4452,24 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
             const uint32_t OW = dst->ne[0];
             elements = { N * OC * OH * OW, 1, 1};
         } break;
+    case GGML_OP_CONV_TRANSPOSE_1D:
+        {
+            elements = { (uint32_t)dst->ne[0], (uint32_t)dst->ne[1], 1 };
+        } break;
+    case GGML_OP_STFT:
+    case GGML_OP_AA_STFT:
+    case GGML_OP_ISTFT:
+    case GGML_OP_AA_ISTFT:
+        {
+            const uint32_t ne = ggml_nelements(dst);
+            if (ne > 65536) {
+                elements = { 256, 256, CEIL_DIV(ne, 65536) };
+            } else if (ne > 256) {
+                elements = { 256, CEIL_DIV(ne, 256), 1 };
+            } else {
+                elements = { ne, 1, 1 };
+            }
+        } break;
     case GGML_OP_ADD:
     case GGML_OP_DIV:
     case GGML_OP_MUL:
@@ -4242,6 +4483,11 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
     case GGML_OP_CPY:
     case GGML_OP_CONCAT:
     case GGML_OP_UPSCALE:
+    case GGML_OP_UPSCALE_LINEAR:
+    case GGML_OP_ROUND:
+    case GGML_OP_RECIPROCAL:
+    case GGML_OP_MOD:
+    case GGML_OP_CUMSUM:
     case GGML_OP_UNARY:
         {
             const uint32_t ne = ggml_nelements(dst);
@@ -4425,6 +4671,22 @@ static void ggml_vk_upscale(ggml_backend_vk_context * ctx, vk_context& subctx, c
     }, dryrun);
 }
 
+static void ggml_vk_upscale_linear(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst, bool dryrun = false) {
+    const uint32_t src0_type_size = ggml_type_size(src0->type);
+
+    const float sf0 = (float)dst->ne[0] / src0->ne[0];
+    const float hsf0 = sf0 / 2.0f;
+    const uint32_t sf = (uint32_t)sf0;
+    const uint32_t hsf = (uint32_t)hsf0;
+
+    ggml_vk_op_f32<vk_op_upscale_linear_push_constants>(ctx, subctx, src0, nullptr, nullptr, dst, GGML_OP_UPSCALE_LINEAR, {
+        (uint32_t)ggml_nelements(dst), 0,
+        (uint32_t)src0->nb[0] / src0_type_size, (uint32_t)src0->nb[1] / src0_type_size, (uint32_t)src0->nb[2] / src0_type_size, (uint32_t)src0->nb[3] / src0_type_size,
+        (uint32_t)src0->ne[0], (uint32_t)dst->ne[0], (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3],
+        sf0, hsf0, sf, hsf,
+    }, dryrun);
+}
+
 static void ggml_vk_scale(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst, bool dryrun = false) {
     float * op_params = (float *)dst->op_params;
     const uint32_t src0_type_size = ggml_type_size(src0->type);
@@ -4436,6 +4698,59 @@ static void ggml_vk_scale(ggml_backend_vk_context * ctx, vk_context& subctx, con
         (uint32_t) dst->ne[0], (uint32_t) dst->ne[1], (uint32_t) dst->ne[2], (uint32_t) dst->ne[3], (uint32_t) dst->nb[0] /  dst_type_size, (uint32_t) dst->nb[1] /  dst_type_size, (uint32_t) dst->nb[2] /  dst_type_size, (uint32_t) dst->nb[3] /  dst_type_size,
         0,
         op_params[0], 0.0f
+    }, dryrun);
+}
+
+static void ggml_vk_round(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst, bool dryrun = false) {
+    const uint32_t src0_type_size = ggml_type_size(src0->type);
+    const uint32_t dst_type_size = ggml_type_size(dst->type);
+
+    ggml_vk_op_f32<vk_op_unary_push_constants>(ctx, subctx, src0, nullptr, nullptr, dst, GGML_OP_ROUND, {
+        (uint32_t)ggml_nelements(src0),
+        (uint32_t)src0->ne[0], (uint32_t)src0->ne[1], (uint32_t)src0->ne[2], (uint32_t)src0->ne[3], (uint32_t)src0->nb[0] / src0_type_size, (uint32_t)src0->nb[1] / src0_type_size, (uint32_t)src0->nb[2] / src0_type_size, (uint32_t)src0->nb[3] / src0_type_size,
+        (uint32_t) dst->ne[0], (uint32_t) dst->ne[1], (uint32_t) dst->ne[2], (uint32_t) dst->ne[3], (uint32_t) dst->nb[0] /  dst_type_size, (uint32_t) dst->nb[1] /  dst_type_size, (uint32_t) dst->nb[2] /  dst_type_size, (uint32_t) dst->nb[3] /  dst_type_size,
+        0,
+        0.0f, 0.0f
+    }, dryrun);
+}
+
+static void ggml_vk_reciprocal(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst, bool dryrun = false) {
+    const uint32_t src0_type_size = ggml_type_size(src0->type);
+    const uint32_t dst_type_size = ggml_type_size(dst->type);
+
+    ggml_vk_op_f32<vk_op_unary_push_constants>(ctx, subctx, src0, nullptr, nullptr, dst, GGML_OP_RECIPROCAL, {
+        (uint32_t)ggml_nelements(src0),
+        (uint32_t)src0->ne[0], (uint32_t)src0->ne[1], (uint32_t)src0->ne[2], (uint32_t)src0->ne[3], (uint32_t)src0->nb[0] / src0_type_size, (uint32_t)src0->nb[1] / src0_type_size, (uint32_t)src0->nb[2] / src0_type_size, (uint32_t)src0->nb[3] / src0_type_size,
+        (uint32_t) dst->ne[0], (uint32_t) dst->ne[1], (uint32_t) dst->ne[2], (uint32_t) dst->ne[3], (uint32_t) dst->nb[0] /  dst_type_size, (uint32_t) dst->nb[1] /  dst_type_size, (uint32_t) dst->nb[2] /  dst_type_size, (uint32_t) dst->nb[3] /  dst_type_size,
+        0,
+        0.0f, 0.0f
+    }, dryrun);
+}
+
+static void ggml_vk_mod(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst, bool dryrun = false) {
+    float * op_params = (float *)dst->op_params;
+    const uint32_t src0_type_size = ggml_type_size(src0->type);
+    const uint32_t dst_type_size = ggml_type_size(dst->type);
+
+    ggml_vk_op_f32<vk_op_unary_push_constants>(ctx, subctx, src0, nullptr, nullptr, dst, GGML_OP_MOD, {
+        (uint32_t)ggml_nelements(src0),
+        (uint32_t)src0->ne[0], (uint32_t)src0->ne[1], (uint32_t)src0->ne[2], (uint32_t)src0->ne[3], (uint32_t)src0->nb[0] / src0_type_size, (uint32_t)src0->nb[1] / src0_type_size, (uint32_t)src0->nb[2] / src0_type_size, (uint32_t)src0->nb[3] / src0_type_size,
+        (uint32_t) dst->ne[0], (uint32_t) dst->ne[1], (uint32_t) dst->ne[2], (uint32_t) dst->ne[3], (uint32_t) dst->nb[0] /  dst_type_size, (uint32_t) dst->nb[1] /  dst_type_size, (uint32_t) dst->nb[2] /  dst_type_size, (uint32_t) dst->nb[3] /  dst_type_size,
+        0,
+        op_params[0], 0.0f
+    }, dryrun);
+}
+
+static void ggml_vk_cumsum(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst, bool dryrun = false) {
+    const uint32_t src0_type_size = ggml_type_size(src0->type);
+    const uint32_t dst_type_size = ggml_type_size(dst->type);
+
+    ggml_vk_op_f32<vk_op_unary_push_constants>(ctx, subctx, src0, nullptr, nullptr, dst, GGML_OP_CUMSUM, {
+        (uint32_t)ggml_nelements(src0),
+        (uint32_t)src0->ne[0], (uint32_t)src0->ne[1], (uint32_t)src0->ne[2], (uint32_t)src0->ne[3], (uint32_t)src0->nb[0] / src0_type_size, (uint32_t)src0->nb[1] / src0_type_size, (uint32_t)src0->nb[2] / src0_type_size, (uint32_t)src0->nb[3] / src0_type_size,
+        (uint32_t) dst->ne[0], (uint32_t) dst->ne[1], (uint32_t) dst->ne[2], (uint32_t) dst->ne[3], (uint32_t) dst->nb[0] /  dst_type_size, (uint32_t) dst->nb[1] /  dst_type_size, (uint32_t) dst->nb[2] /  dst_type_size, (uint32_t) dst->nb[3] /  dst_type_size,
+        0,
+        0.0f, 0.0f
     }, dryrun);
 }
 
@@ -4670,6 +4985,81 @@ static void ggml_vk_im2col(ggml_backend_vk_context * ctx, vk_context& subctx, co
     }, dryrun);
 }
 
+static void ggml_vk_conv_transpose_1d(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool dryrun = false) {
+    GGML_ASSERT(src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16);
+
+    const uint32_t src0_type_size = ggml_type_size(src0->type);
+    const uint32_t src1_type_size = ggml_type_size(src1->type);
+    const uint32_t dst_type_size = ggml_type_size(dst->type);
+
+    const int32_t s0 = ((const int32_t *)dst->op_params)[0];
+    const int32_t p0 = ((const int32_t *)dst->op_params)[1];
+    const int32_t g0 = ((const int32_t *)dst->op_params)[3];
+
+    ggml_vk_op_f32<vk_op_conv_transpose_1d_push_constants>(ctx, subctx, src0, src1, nullptr, dst, GGML_OP_CONV_TRANSPOSE_1D, {
+        (uint32_t)src0->ne[1],
+        (uint32_t)src0->ne[2],
+        (uint32_t)src0->ne[0],
+        (uint32_t)src1->ne[0],
+        (uint32_t)dst->ne[0],
+        (uint32_t)src0->nb[1] / src0_type_size,
+        (uint32_t)src0->nb[2] / src0_type_size,
+        (uint32_t)src1->nb[1] / src1_type_size,
+        (uint32_t)dst->nb[1] / dst_type_size,
+        s0,
+        p0,
+        (uint32_t)g0,
+    }, dryrun);
+}
+
+static void ggml_vk_stft(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool dryrun = false) {
+    GGML_ASSERT(src0->type == GGML_TYPE_F32);
+    GGML_ASSERT(src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+
+    const uint32_t src0_type_size = ggml_type_size(src0->type);
+    const uint32_t src1_type_size = ggml_type_size(src1->type);
+    const uint32_t dst_type_size = ggml_type_size(dst->type);
+    const uint32_t n_fft = ((const int32_t *)dst->op_params)[0];
+    const uint32_t hop = ((const int32_t *)dst->op_params)[1];
+
+    ggml_vk_op_f32<vk_op_stft_push_constants>(ctx, subctx, src0, src1, nullptr, dst, dst->op, {
+        (uint32_t)ggml_nelements(dst),
+        n_fft,
+        hop,
+        (uint32_t)src0->ne[0], (uint32_t)src0->ne[1],
+        (uint32_t)src0->nb[0] / src0_type_size, (uint32_t)src0->nb[1] / src0_type_size,
+        (uint32_t)src1->nb[0] / src1_type_size,
+        (uint32_t)dst->ne[0], (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3],
+        (uint32_t)dst->nb[0] / dst_type_size, (uint32_t)dst->nb[1] / dst_type_size, (uint32_t)dst->nb[2] / dst_type_size, (uint32_t)dst->nb[3] / dst_type_size,
+    }, dryrun);
+}
+
+static void ggml_vk_istft(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool dryrun = false) {
+    GGML_ASSERT(src0->type == GGML_TYPE_F32);
+    GGML_ASSERT(src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+
+    const uint32_t src0_type_size = ggml_type_size(src0->type);
+    const uint32_t src1_type_size = ggml_type_size(src1->type);
+    const uint32_t dst_type_size = ggml_type_size(dst->type);
+    const uint32_t n_fft = ((const int32_t *)dst->op_params)[0];
+    const uint32_t hop = ((const int32_t *)dst->op_params)[1];
+
+    ggml_vk_op_f32<vk_op_istft_push_constants>(ctx, subctx, src0, src1, nullptr, dst, dst->op, {
+        (uint32_t)ggml_nelements(dst),
+        n_fft,
+        hop,
+        (uint32_t)src0->ne[0], (uint32_t)src0->ne[1], (uint32_t)src0->ne[2], (uint32_t)src0->ne[3],
+        (uint32_t)src0->nb[0] / src0_type_size, (uint32_t)src0->nb[1] / src0_type_size, (uint32_t)src0->nb[2] / src0_type_size, (uint32_t)src0->nb[3] / src0_type_size,
+        (uint32_t)src1->nb[0] / src1_type_size,
+        (uint32_t)dst->ne[0], (uint32_t)dst->ne[1],
+        (uint32_t)dst->nb[0] / dst_type_size, (uint32_t)dst->nb[1] / dst_type_size,
+    }, dryrun);
+}
+
 static void ggml_vk_timestep_embedding(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst, bool dryrun = false) {
     const uint32_t dim = dst->op_params[0];
     const uint32_t max_period = dst->op_params[1];
@@ -4711,6 +5101,379 @@ static void ggml_vk_pool_2d(ggml_backend_vk_context * ctx, vk_context& subctx, c
 static void ggml_vk_leaky_relu(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst, bool dryrun = false) {
     const float * op_params = (const float *)dst->op_params;
     ggml_vk_op_f32<vk_op_push_constants>(ctx, subctx, src0, nullptr, nullptr, dst, GGML_OP_LEAKY_RELU, { (uint32_t)ggml_nelements(src0), 0, op_params[0], 0.0f }, dryrun);
+}
+
+static bool ggml_vk_kokoro_lstm_scan_supported(const ggml_tensor * op) {
+    const ggml_tensor * input_gates       = op->src[0];
+    const ggml_tensor * recurrent_weights = op->src[1];
+    const ggml_tensor * recurrent_biases  = op->src[2];
+    const ggml_tensor * h0                = op->src[3];
+    const ggml_tensor * c0                = op->src[4];
+
+    if (op->type != GGML_TYPE_F32 ||
+        input_gates == nullptr || recurrent_weights == nullptr || recurrent_biases == nullptr || h0 == nullptr || c0 == nullptr ||
+        input_gates->type != GGML_TYPE_F32 || recurrent_weights->type != GGML_TYPE_F32 || recurrent_biases->type != GGML_TYPE_F32 ||
+        h0->type != GGML_TYPE_F32 || c0->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    if (!ggml_is_contiguous(input_gates) || !ggml_is_contiguous(recurrent_weights) ||
+        !ggml_is_contiguous(recurrent_biases) || !ggml_is_contiguous(h0) || !ggml_is_contiguous(c0) ||
+        !ggml_is_contiguous(op)) {
+        return false;
+    }
+
+    const int64_t hidden = op->ne[0];
+    const int64_t sequence = op->ne[1];
+    return hidden > 0 && hidden <= 256 && sequence > 0 &&
+           h0->ne[0] == hidden && c0->ne[0] == hidden &&
+           input_gates->ne[0] == 4 * hidden && input_gates->ne[1] == sequence &&
+           recurrent_weights->ne[0] == hidden && recurrent_weights->ne[1] == 4 * hidden &&
+           recurrent_biases->ne[0] == 4 * hidden;
+}
+
+static void ggml_vk_kokoro_lstm_scan(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst, bool dryrun = false) {
+    GGML_ASSERT(dst->op == GGML_OP_KOKORO_LSTM_SCAN);
+    GGML_ASSERT(ggml_vk_kokoro_lstm_scan_supported(dst));
+
+    vk_pipeline pipeline = ctx->device->pipeline_kokoro_lstm_scan_f32;
+    if (pipeline == nullptr) {
+        GGML_ABORT("ggml_vulkan: missing Kokoro LSTM scan pipeline");
+    }
+
+    if (dryrun) {
+        ggml_pipeline_request_descriptor_sets(ctx->device, pipeline, 1);
+        return;
+    }
+
+    ggml_tensor * input_gates       = dst->src[0];
+    ggml_tensor * recurrent_weights = dst->src[1];
+    ggml_tensor * recurrent_biases  = dst->src[2];
+    ggml_tensor * h0                = dst->src[3];
+    ggml_tensor * c0                = dst->src[4];
+
+    auto tensor_subbuffer = [&](const ggml_tensor * tensor) -> vk_subbuffer {
+        GGML_ASSERT(tensor->buffer != nullptr);
+
+        ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
+        vk_buffer buffer = nullptr;
+        size_t offset = vk_tensor_offset(tensor) + tensor->view_offs;
+
+        if (ctx->device->uma) {
+            size_t host_offset = 0;
+            ggml_vk_host_get(ctx->device, tensor->data, buffer, host_offset);
+            if (buffer != nullptr) {
+                offset = host_offset;
+            }
+        }
+        if (buffer == nullptr) {
+            buffer = buf_ctx->dev_buffer;
+        }
+
+        GGML_ASSERT(buffer != nullptr);
+
+        uint64_t size = ggml_nbytes(tensor);
+        if (offset + size >= buffer->size) {
+            size = VK_WHOLE_SIZE;
+        }
+        return { buffer, offset, size };
+    };
+
+    const vk_op_kokoro_lstm_scan_push_constants pc = {
+        (uint32_t)dst->ne[0],
+        (uint32_t)dst->ne[1],
+        (uint32_t)(ggml_get_op_params_i32(dst, 0) != 0),
+        (uint32_t)(input_gates->nb[1] / sizeof(float)),
+        (uint32_t)(recurrent_weights->nb[1] / sizeof(float)),
+        (uint32_t)(dst->nb[1] / sizeof(float)),
+    };
+
+    ggml_vk_sync_buffers(subctx);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {
+        tensor_subbuffer(input_gates),
+        tensor_subbuffer(recurrent_weights),
+        tensor_subbuffer(recurrent_biases),
+        tensor_subbuffer(h0),
+        tensor_subbuffer(c0),
+        tensor_subbuffer(dst),
+    }, sizeof(vk_op_kokoro_lstm_scan_push_constants), &pc, {1, 1, 1});
+}
+
+static bool ggml_vk_kokoro_conv_1d_supported(const ggml_tensor * op) {
+    const ggml_tensor * weight = op->src[0];
+    const ggml_tensor * input  = op->src[1];
+
+    if (op->type != GGML_TYPE_F32 || weight == nullptr || input == nullptr ||
+        weight->type != GGML_TYPE_F32 || input->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    if (!ggml_is_contiguous(weight) || !ggml_is_contiguous(op)) {
+        return false;
+    }
+
+    return op->ne[0] > 0 && op->ne[1] == weight->ne[2] && op->ne[2] == input->ne[2] &&
+           weight->ne[0] > 0 && weight->ne[1] == input->ne[1] && input->ne[3] == 1;
+}
+
+static void ggml_vk_kokoro_conv_1d(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst, bool dryrun = false) {
+    GGML_ASSERT(dst->op == GGML_OP_KOKORO_CONV_1D);
+    GGML_ASSERT(ggml_vk_kokoro_conv_1d_supported(dst));
+
+    vk_pipeline pipeline = ctx->device->pipeline_kokoro_conv_1d_f32;
+    if (pipeline == nullptr) {
+        GGML_ABORT("ggml_vulkan: missing Kokoro Conv1D pipeline");
+    }
+
+    if (dryrun) {
+        ggml_pipeline_request_descriptor_sets(ctx->device, pipeline, 1);
+        return;
+    }
+
+    ggml_tensor * weight = dst->src[0];
+    ggml_tensor * input  = dst->src[1];
+
+    auto tensor_subbuffer = [&](const ggml_tensor * tensor) -> vk_subbuffer {
+        GGML_ASSERT(tensor->buffer != nullptr);
+
+        ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
+        vk_buffer buffer = nullptr;
+        size_t offset = vk_tensor_offset(tensor) + tensor->view_offs;
+
+        if (ctx->device->uma) {
+            size_t host_offset = 0;
+            ggml_vk_host_get(ctx->device, tensor->data, buffer, host_offset);
+            if (buffer != nullptr) {
+                offset = host_offset;
+            }
+        }
+        if (buffer == nullptr) {
+            buffer = buf_ctx->dev_buffer;
+        }
+
+        GGML_ASSERT(buffer != nullptr);
+
+        uint64_t size = ggml_nbytes(tensor);
+        if (offset + size >= buffer->size) {
+            size = VK_WHOLE_SIZE;
+        }
+        return { buffer, offset, size };
+    };
+
+    const vk_op_kokoro_conv_1d_push_constants pc = {
+        (uint32_t)dst->ne[0],
+        (uint32_t)dst->ne[1],
+        (uint32_t)weight->ne[1],
+        (uint32_t)dst->ne[2],
+        (uint32_t)weight->ne[0],
+        (uint32_t)input->ne[0],
+        ggml_get_op_params_i32(dst, 0),
+        ggml_get_op_params_i32(dst, 1),
+        ggml_get_op_params_i32(dst, 2),
+        (uint32_t)(input->nb[0] / sizeof(float)),
+        (uint32_t)(input->nb[1] / sizeof(float)),
+        (uint32_t)(input->nb[2] / sizeof(float)),
+        (uint32_t)(weight->nb[1] / sizeof(float)),
+        (uint32_t)(weight->nb[2] / sizeof(float)),
+        (uint32_t)(dst->nb[1] / sizeof(float)),
+        (uint32_t)(dst->nb[2] / sizeof(float)),
+    };
+
+    ggml_vk_sync_buffers(subctx);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {
+        tensor_subbuffer(weight),
+        tensor_subbuffer(input),
+        tensor_subbuffer(dst),
+    }, sizeof(vk_op_kokoro_conv_1d_push_constants), &pc, {(uint32_t)ggml_nelements(dst), 1, 1});
+}
+
+static bool ggml_vk_kokoro_snake_1d_t_supported(const ggml_tensor * op) {
+    const ggml_tensor * alpha = op->src[0];
+    const ggml_tensor * input = op->src[1];
+
+    if (op->type != GGML_TYPE_F32 || alpha == nullptr || input == nullptr ||
+        alpha->type != GGML_TYPE_F32 || input->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    if (!ggml_is_contiguous(alpha) || !ggml_is_contiguous(op)) {
+        return false;
+    }
+
+    const int64_t channels = input->ne[0];
+    return op->ne[0] == input->ne[1] &&
+           op->ne[1] == channels &&
+           op->ne[2] == input->ne[2] &&
+           input->ne[3] == 1 &&
+           (ggml_nelements(alpha) == 1 || alpha->ne[0] == channels || alpha->ne[1] == channels);
+}
+
+static void ggml_vk_kokoro_snake_1d_t(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst, bool dryrun = false) {
+    GGML_ASSERT(dst->op == GGML_OP_KOKORO_SNAKE_1D_T);
+    GGML_ASSERT(ggml_vk_kokoro_snake_1d_t_supported(dst));
+
+    vk_pipeline pipeline = ctx->device->pipeline_kokoro_snake_1d_t_f32;
+    if (pipeline == nullptr) {
+        GGML_ABORT("ggml_vulkan: missing Kokoro Snake1D transpose pipeline");
+    }
+
+    if (dryrun) {
+        ggml_pipeline_request_descriptor_sets(ctx->device, pipeline, 1);
+        return;
+    }
+
+    ggml_tensor * alpha = dst->src[0];
+    ggml_tensor * input = dst->src[1];
+
+    auto tensor_subbuffer = [&](const ggml_tensor * tensor) -> vk_subbuffer {
+        GGML_ASSERT(tensor->buffer != nullptr);
+
+        ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
+        vk_buffer buffer = nullptr;
+        size_t offset = vk_tensor_offset(tensor) + tensor->view_offs;
+
+        if (ctx->device->uma) {
+            size_t host_offset = 0;
+            ggml_vk_host_get(ctx->device, tensor->data, buffer, host_offset);
+            if (buffer != nullptr) {
+                offset = host_offset;
+            }
+        }
+        if (buffer == nullptr) {
+            buffer = buf_ctx->dev_buffer;
+        }
+
+        GGML_ASSERT(buffer != nullptr);
+
+        uint64_t size = ggml_nbytes(tensor);
+        if (offset + size >= buffer->size) {
+            size = VK_WHOLE_SIZE;
+        }
+        return { buffer, offset, size };
+    };
+
+    const vk_op_kokoro_snake_1d_t_push_constants pc = {
+        (uint32_t)dst->ne[0],
+        (uint32_t)dst->ne[1],
+        (uint32_t)dst->ne[2],
+        (uint32_t)(input->nb[0] / sizeof(float)),
+        (uint32_t)(input->nb[1] / sizeof(float)),
+        (uint32_t)(input->nb[2] / sizeof(float)),
+        (uint32_t)alpha->ne[0],
+        (uint32_t)alpha->ne[1],
+        (uint32_t)(alpha->nb[0] / sizeof(float)),
+        (uint32_t)(alpha->nb[1] / sizeof(float)),
+    };
+
+    ggml_vk_sync_buffers(subctx);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {
+        tensor_subbuffer(alpha),
+        tensor_subbuffer(input),
+        tensor_subbuffer(dst),
+    }, sizeof(vk_op_kokoro_snake_1d_t_push_constants), &pc, {(uint32_t)ggml_nelements(dst), 1, 1});
+}
+
+static bool ggml_vk_kokoro_adain_snake_1d_t_supported(const ggml_tensor * op) {
+    const ggml_tensor * alpha = op->src[0];
+    const ggml_tensor * input = op->src[1];
+    const ggml_tensor * gamma = op->src[2];
+    const ggml_tensor * beta  = op->src[3];
+
+    if (op->type != GGML_TYPE_F32 || alpha == nullptr || input == nullptr || gamma == nullptr || beta == nullptr ||
+        alpha->type != GGML_TYPE_F32 || input->type != GGML_TYPE_F32 ||
+        gamma->type != GGML_TYPE_F32 || beta->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    if (!ggml_is_contiguous(alpha) || !ggml_is_contiguous(op)) {
+        return false;
+    }
+
+    const int64_t channels = input->ne[0];
+    return op->ne[0] == input->ne[1] &&
+           op->ne[1] == channels &&
+           op->ne[2] == input->ne[2] &&
+           input->ne[3] == 1 &&
+           (ggml_nelements(alpha) == 1 || alpha->ne[0] == channels || alpha->ne[1] == channels) &&
+           (ggml_nelements(gamma) == 1 || gamma->ne[0] == channels || gamma->ne[1] == channels) &&
+           (ggml_nelements(beta) == 1 || beta->ne[0] == channels || beta->ne[1] == channels);
+}
+
+static void ggml_vk_kokoro_adain_snake_1d_t(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst, bool dryrun = false) {
+    GGML_ASSERT(dst->op == GGML_OP_KOKORO_ADAIN_SNAKE_1D_T);
+    GGML_ASSERT(ggml_vk_kokoro_adain_snake_1d_t_supported(dst));
+
+    vk_pipeline pipeline = ctx->device->pipeline_kokoro_adain_snake_1d_t_f32;
+    if (pipeline == nullptr) {
+        GGML_ABORT("ggml_vulkan: missing Kokoro AdaIN Snake1D transpose pipeline");
+    }
+
+    if (dryrun) {
+        ggml_pipeline_request_descriptor_sets(ctx->device, pipeline, 1);
+        return;
+    }
+
+    ggml_tensor * alpha = dst->src[0];
+    ggml_tensor * input = dst->src[1];
+    ggml_tensor * gamma = dst->src[2];
+    ggml_tensor * beta  = dst->src[3];
+
+    auto tensor_subbuffer = [&](const ggml_tensor * tensor) -> vk_subbuffer {
+        GGML_ASSERT(tensor->buffer != nullptr);
+
+        ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
+        vk_buffer buffer = nullptr;
+        size_t offset = vk_tensor_offset(tensor) + tensor->view_offs;
+
+        if (ctx->device->uma) {
+            size_t host_offset = 0;
+            ggml_vk_host_get(ctx->device, tensor->data, buffer, host_offset);
+            if (buffer != nullptr) {
+                offset = host_offset;
+            }
+        }
+        if (buffer == nullptr) {
+            buffer = buf_ctx->dev_buffer;
+        }
+
+        GGML_ASSERT(buffer != nullptr);
+
+        uint64_t size = ggml_nbytes(tensor);
+        if (offset + size >= buffer->size) {
+            size = VK_WHOLE_SIZE;
+        }
+        return { buffer, offset, size };
+    };
+
+    const vk_op_kokoro_adain_snake_1d_t_push_constants pc = {
+        (uint32_t)dst->ne[0],
+        (uint32_t)dst->ne[1],
+        (uint32_t)dst->ne[2],
+        (uint32_t)(input->nb[0] / sizeof(float)),
+        (uint32_t)(input->nb[1] / sizeof(float)),
+        (uint32_t)(input->nb[2] / sizeof(float)),
+        (uint32_t)alpha->ne[0],
+        (uint32_t)alpha->ne[1],
+        (uint32_t)(alpha->nb[0] / sizeof(float)),
+        (uint32_t)(alpha->nb[1] / sizeof(float)),
+        (uint32_t)gamma->ne[0],
+        (uint32_t)gamma->ne[1],
+        (uint32_t)(gamma->nb[0] / sizeof(float)),
+        (uint32_t)(gamma->nb[1] / sizeof(float)),
+        (uint32_t)beta->ne[0],
+        (uint32_t)beta->ne[1],
+        (uint32_t)(beta->nb[0] / sizeof(float)),
+        (uint32_t)(beta->nb[1] / sizeof(float)),
+    };
+
+    ggml_vk_sync_buffers(subctx);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {
+        tensor_subbuffer(alpha),
+        tensor_subbuffer(input),
+        tensor_subbuffer(gamma),
+        tensor_subbuffer(beta),
+        tensor_subbuffer(dst),
+    }, sizeof(vk_op_kokoro_adain_snake_1d_t_push_constants), &pc, {(uint32_t)ggml_nelements(dst), 1, 1});
 }
 
 #ifdef GGML_VULKAN_RUN_TESTS
@@ -5551,6 +6314,9 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_tensor * nod
         case GGML_UNARY_OP_GELU:
         case GGML_UNARY_OP_GELU_QUICK:
         case GGML_UNARY_OP_RELU:
+        case GGML_UNARY_OP_STEP:
+        case GGML_UNARY_OP_EXP:
+        case GGML_UNARY_OP_SIGMOID:
         case GGML_UNARY_OP_TANH:
             break;
         default:
@@ -5565,7 +6331,12 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_tensor * nod
     case GGML_OP_DIV:
     case GGML_OP_CONCAT:
     case GGML_OP_UPSCALE:
+    case GGML_OP_UPSCALE_LINEAR:
     case GGML_OP_SCALE:
+    case GGML_OP_ROUND:
+    case GGML_OP_RECIPROCAL:
+    case GGML_OP_MOD:
+    case GGML_OP_CUMSUM:
     case GGML_OP_SQR:
     case GGML_OP_SIN:
     case GGML_OP_COS:
@@ -5587,7 +6358,16 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_tensor * nod
     case GGML_OP_IM2COL:
     case GGML_OP_TIMESTEP_EMBEDDING:
     case GGML_OP_POOL_2D:
+    case GGML_OP_CONV_TRANSPOSE_1D:
+    case GGML_OP_STFT:
+    case GGML_OP_AA_STFT:
+    case GGML_OP_ISTFT:
+    case GGML_OP_AA_ISTFT:
     case GGML_OP_LEAKY_RELU:
+    case GGML_OP_KOKORO_LSTM_SCAN:
+    case GGML_OP_KOKORO_CONV_1D:
+    case GGML_OP_KOKORO_SNAKE_1D_T:
+    case GGML_OP_KOKORO_ADAIN_SNAKE_1D_T:
         break;
     default:
         std::cerr << "ggml_vulkan: Error: Missing op: " << ggml_op_name(node->op) << std::endl;
@@ -5640,8 +6420,28 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_tensor * nod
         ggml_vk_upscale(ctx, compute_ctx, src0, node, dryrun);
 
         break;
+    case GGML_OP_UPSCALE_LINEAR:
+        ggml_vk_upscale_linear(ctx, compute_ctx, src0, node, dryrun);
+
+        break;
     case GGML_OP_SCALE:
         ggml_vk_scale(ctx, compute_ctx, src0, node, dryrun);
+
+        break;
+    case GGML_OP_ROUND:
+        ggml_vk_round(ctx, compute_ctx, src0, node, dryrun);
+
+        break;
+    case GGML_OP_RECIPROCAL:
+        ggml_vk_reciprocal(ctx, compute_ctx, src0, node, dryrun);
+
+        break;
+    case GGML_OP_MOD:
+        ggml_vk_mod(ctx, compute_ctx, src0, node, dryrun);
+
+        break;
+    case GGML_OP_CUMSUM:
+        ggml_vk_cumsum(ctx, compute_ctx, src0, node, dryrun);
 
         break;
     case GGML_OP_SQR:
@@ -5688,6 +6488,9 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_tensor * nod
         case GGML_UNARY_OP_GELU:
         case GGML_UNARY_OP_GELU_QUICK:
         case GGML_UNARY_OP_RELU:
+        case GGML_UNARY_OP_STEP:
+        case GGML_UNARY_OP_EXP:
+        case GGML_UNARY_OP_SIGMOID:
         case GGML_UNARY_OP_TANH:
             ggml_vk_unary(ctx, compute_ctx, src0, node, dryrun);
             break;
@@ -5727,8 +6530,38 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_tensor * nod
         ggml_vk_pool_2d(ctx, compute_ctx, src0, node, dryrun);
 
         break;
+    case GGML_OP_CONV_TRANSPOSE_1D:
+        ggml_vk_conv_transpose_1d(ctx, compute_ctx, src0, src1, node, dryrun);
+
+        break;
+    case GGML_OP_STFT:
+    case GGML_OP_AA_STFT:
+        ggml_vk_stft(ctx, compute_ctx, src0, src1, node, dryrun);
+
+        break;
+    case GGML_OP_ISTFT:
+    case GGML_OP_AA_ISTFT:
+        ggml_vk_istft(ctx, compute_ctx, src0, src1, node, dryrun);
+
+        break;
     case GGML_OP_LEAKY_RELU:
         ggml_vk_leaky_relu(ctx, compute_ctx, src0, node, dryrun);
+
+        break;
+    case GGML_OP_KOKORO_LSTM_SCAN:
+        ggml_vk_kokoro_lstm_scan(ctx, compute_ctx, node, dryrun);
+
+        break;
+    case GGML_OP_KOKORO_CONV_1D:
+        ggml_vk_kokoro_conv_1d(ctx, compute_ctx, node, dryrun);
+
+        break;
+    case GGML_OP_KOKORO_SNAKE_1D_T:
+        ggml_vk_kokoro_snake_1d_t(ctx, compute_ctx, node, dryrun);
+
+        break;
+    case GGML_OP_KOKORO_ADAIN_SNAKE_1D_T:
+        ggml_vk_kokoro_adain_snake_1d_t(ctx, compute_ctx, node, dryrun);
 
         break;
     case GGML_OP_MUL_MAT:
@@ -5753,6 +6586,8 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_tensor * nod
     // Force context reset on each node so that each tensor ends up in its own context
     // and can be run and compared to its CPU equivalent separately
     last_node = true;
+    node_begin = node;
+    node_idx_begin = node_idx;
 #endif
 
     if (submit || last_node) {
@@ -5793,7 +6628,12 @@ static bool ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_tensor *
     case GGML_OP_DIV:
     case GGML_OP_CONCAT:
     case GGML_OP_UPSCALE:
+    case GGML_OP_UPSCALE_LINEAR:
     case GGML_OP_SCALE:
+    case GGML_OP_ROUND:
+    case GGML_OP_RECIPROCAL:
+    case GGML_OP_MOD:
+    case GGML_OP_CUMSUM:
     case GGML_OP_SQR:
     case GGML_OP_SIN:
     case GGML_OP_COS:
@@ -5818,8 +6658,17 @@ static bool ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_tensor *
     case GGML_OP_IM2COL:
     case GGML_OP_TIMESTEP_EMBEDDING:
     case GGML_OP_POOL_2D:
+    case GGML_OP_CONV_TRANSPOSE_1D:
+    case GGML_OP_STFT:
+    case GGML_OP_AA_STFT:
+    case GGML_OP_ISTFT:
+    case GGML_OP_AA_ISTFT:
     case GGML_OP_LEAKY_RELU:
     case GGML_OP_REPEAT:
+    case GGML_OP_KOKORO_LSTM_SCAN:
+    case GGML_OP_KOKORO_CONV_1D:
+    case GGML_OP_KOKORO_SNAKE_1D_T:
+    case GGML_OP_KOKORO_ADAIN_SNAKE_1D_T:
         buf = tensor->buffer;
 
         break;
@@ -5829,6 +6678,9 @@ static bool ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_tensor *
         case GGML_UNARY_OP_GELU:
         case GGML_UNARY_OP_GELU_QUICK:
         case GGML_UNARY_OP_RELU:
+        case GGML_UNARY_OP_STEP:
+        case GGML_UNARY_OP_EXP:
+        case GGML_UNARY_OP_SIGMOID:
         case GGML_UNARY_OP_TANH:
             buf = tensor->buffer;
             break;
@@ -5870,6 +6722,9 @@ static bool ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_tensor *
             memcpy(cpy.dst, cpy.src, cpy.n);
         }
 
+#ifdef GGML_VULKAN_PERF
+        const auto perf_start = std::chrono::steady_clock::now();
+#endif
         ggml_vk_submit(subctx, use_fence ? ctx->fence : vk::Fence{});
 
         if (use_fence) {
@@ -5877,6 +6732,13 @@ static bool ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_tensor *
 
             ctx->device->device.resetFences({ ctx->fence });
         }
+#ifdef GGML_VULKAN_PERF
+        if (use_fence) {
+            const auto perf_end = std::chrono::steady_clock::now();
+            const auto perf_us = std::chrono::duration_cast<std::chrono::microseconds>(perf_end - perf_start).count();
+            ctx->device->perf_logger->log_timing(tensor, (uint64_t)perf_us);
+        }
+#endif
 #ifdef GGML_VULKAN_CHECK_RESULTS
         ggml_vk_check_results_1(tensor);
 #endif
@@ -6311,6 +7173,19 @@ static bool ggml_vk_is_empty(ggml_tensor * node) {
     return ggml_is_empty(node) || node->op == GGML_OP_NONE || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_TRANSPOSE || node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE;
 }
 
+static int ggml_vk_submit_count() {
+    const char * env = std::getenv("GGML_VK_SUBMIT_COUNT");
+    if (!env || !env[0]) {
+        return 100;
+    }
+    char * end = nullptr;
+    long value = std::strtol(env, &end, 10);
+    if (end == env || value < 1) {
+        return 100;
+    }
+    return (int)std::min<long>(value, 100000);
+}
+
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
@@ -6334,8 +7209,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     bool first_node_in_batch = true; // true if next node will be first node in a batch
     int submit_node_idx = 0; // index to first node in a batch
 
-    // submit work every submit_count node to overlap CPU cmdbuffer generation with GPU execution
-    constexpr int submit_count = 100;
+    // Submit work every submit_count node to overlap CPU cmdbuffer generation with GPU execution.
+    // Kokoro's generator has many short kernels, so keep this tunable for profiling.
+    const int submit_count = ggml_vk_submit_count();
     int submitted_nodes = 0;
     for (int i = 0; i < cgraph->n_nodes; i++) {
         if (first_node_in_batch) {
@@ -6507,6 +7383,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 case GGML_UNARY_OP_GELU_QUICK:
                 case GGML_UNARY_OP_SILU:
                 case GGML_UNARY_OP_RELU:
+                case GGML_UNARY_OP_STEP:
+                case GGML_UNARY_OP_EXP:
+                case GGML_UNARY_OP_SIGMOID:
                 case GGML_UNARY_OP_TANH:
                     return ggml_is_contiguous(op->src[0]);
                 default:
@@ -6590,6 +7469,33 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             return ggml_type_size(op->type) == sizeof(float) && ggml_type_size(op->src[0]->type) == sizeof(float);
         case GGML_OP_ROPE:
             return ggml_is_contiguous(op->src[0]);
+        case GGML_OP_UPSCALE_LINEAR:
+        case GGML_OP_ROUND:
+        case GGML_OP_RECIPROCAL:
+        case GGML_OP_MOD:
+        case GGML_OP_CUMSUM:
+            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32;
+        case GGML_OP_CONV_TRANSPOSE_1D:
+            return op->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16);
+        case GGML_OP_STFT:
+        case GGML_OP_AA_STFT:
+        case GGML_OP_ISTFT:
+        case GGML_OP_AA_ISTFT:
+            return op->type == GGML_TYPE_F32 &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op->src[1]);
+        case GGML_OP_KOKORO_LSTM_SCAN:
+            return ggml_vk_kokoro_lstm_scan_supported(op);
+        case GGML_OP_KOKORO_CONV_1D:
+            return ggml_vk_kokoro_conv_1d_supported(op);
+        case GGML_OP_KOKORO_SNAKE_1D_T:
+            return ggml_vk_kokoro_snake_1d_t_supported(op);
+        case GGML_OP_KOKORO_ADAIN_SNAKE_1D_T:
+            return ggml_vk_kokoro_adain_snake_1d_t_supported(op);
         case GGML_OP_NONE:
         case GGML_OP_RESHAPE:
         case GGML_OP_VIEW:
@@ -7027,8 +7933,26 @@ static void ggml_vk_check_results_0(ggml_tensor * tensor) {
         tensor_clone = ggml_concat(ggml_ctx, src0_clone, src1_clone, *(int *)tensor->op_params);
     } else if (tensor->op == GGML_OP_UPSCALE) {
         tensor_clone = ggml_upscale_ext(ggml_ctx, src0_clone, tensor->ne[0], tensor->ne[1], tensor->ne[2], tensor->ne[3]);
+    } else if (tensor->op == GGML_OP_UPSCALE_LINEAR) {
+        tensor_clone = ggml_upscale_linear(ggml_ctx, src0_clone, tensor->ne[0] / src0_clone->ne[0]);
     } else if (tensor->op == GGML_OP_SCALE) {
         tensor_clone = ggml_scale(ggml_ctx, src0_clone, ((float *)tensor->op_params)[0]);
+    } else if (tensor->op == GGML_OP_ROUND) {
+        tensor_clone = ggml_round(ggml_ctx, src0_clone);
+    } else if (tensor->op == GGML_OP_RECIPROCAL) {
+        tensor_clone = ggml_reciprocal(ggml_ctx, src0_clone);
+    } else if (tensor->op == GGML_OP_MOD) {
+        tensor_clone = ggml_mod(ggml_ctx, src0_clone, ((float *)tensor->op_params)[0]);
+    } else if (tensor->op == GGML_OP_CUMSUM) {
+        tensor_clone = ggml_cumsum(ggml_ctx, src0_clone);
+    } else if (tensor->op == GGML_OP_STFT || tensor->op == GGML_OP_AA_STFT) {
+        const int32_t n_fft = ((const int32_t *)tensor->op_params)[0];
+        const int32_t hop = ((const int32_t *)tensor->op_params)[1];
+        tensor_clone = ggml_stft(ggml_ctx, src0_clone, src1_clone, n_fft, hop, tensor->op == GGML_OP_AA_STFT);
+    } else if (tensor->op == GGML_OP_ISTFT || tensor->op == GGML_OP_AA_ISTFT) {
+        const int32_t n_fft = ((const int32_t *)tensor->op_params)[0];
+        const int32_t hop = ((const int32_t *)tensor->op_params)[1];
+        tensor_clone = ggml_istft(ggml_ctx, src0_clone, src1_clone, n_fft, hop, tensor->op == GGML_OP_AA_ISTFT);
     } else if (tensor->op == GGML_OP_SQR) {
         tensor_clone = ggml_sqr(ggml_ctx, src0_clone);
     } else if (tensor->op == GGML_OP_SIN) {
@@ -7085,6 +8009,15 @@ static void ggml_vk_check_results_0(ggml_tensor * tensor) {
         case GGML_UNARY_OP_RELU:
             tensor_clone = ggml_relu(ggml_ctx, src0_clone);
             break;
+        case GGML_UNARY_OP_STEP:
+            tensor_clone = ggml_step(ggml_ctx, src0_clone);
+            break;
+        case GGML_UNARY_OP_EXP:
+            tensor_clone = ggml_exp(ggml_ctx, src0_clone);
+            break;
+        case GGML_UNARY_OP_SIGMOID:
+            tensor_clone = ggml_sigmoid(ggml_ctx, src0_clone);
+            break;
         case GGML_UNARY_OP_TANH:
             tensor_clone = ggml_tanh(ggml_ctx, src0_clone);
             break;
@@ -7126,12 +8059,18 @@ static void ggml_vk_check_results_0(ggml_tensor * tensor) {
 
         const bool is_2D = tensor->op_params[6] == 1;
         tensor_clone = ggml_im2col(ggml_ctx, src0_clone, src1_clone, s0, s1, p0, p1, d0, d1, is_2D, tensor->type);
+    } else if (tensor->op == GGML_OP_CONV_TRANSPOSE_1D) {
+        const int32_t s0 = tensor->op_params[0];
+        const int32_t p0 = tensor->op_params[1];
+        const int32_t d0 = tensor->op_params[2];
+        const int32_t g0 = tensor->op_params[3];
+        tensor_clone = ggml_conv_transpose_1d(ggml_ctx, src0_clone, src1_clone, s0, p0, d0, 0, g0);
     } else if (tensor->op == GGML_OP_TIMESTEP_EMBEDDING) {
         const int32_t dim = tensor->op_params[0];
         const int32_t max_period = tensor->op_params[1];
         tensor_clone = ggml_timestep_embedding(ggml_ctx, src0_clone, dim, max_period);
     } else if (tensor->op == GGML_OP_POOL_2D) {
-        enum ggml_op_pool op = static_cast<ggml_op_pool>(dst->op_params[0]);
+        enum ggml_op_pool op = static_cast<ggml_op_pool>(tensor->op_params[0]);
         const int32_t k0 = tensor->op_params[1];
         const int32_t k1 = tensor->op_params[2];
         const int32_t s0 = tensor->op_params[3];

@@ -527,6 +527,10 @@ extern "C" {
         GGML_OP_GET_REL_POS,
         GGML_OP_ADD_REL_POS,
         GGML_OP_RWKV_WKV6,
+        GGML_OP_KOKORO_LSTM_SCAN,
+        GGML_OP_KOKORO_CONV_1D,
+        GGML_OP_KOKORO_SNAKE_1D_T,
+        GGML_OP_KOKORO_ADAIN_SNAKE_1D_T,
 
         GGML_OP_UNARY,
 
@@ -1938,6 +1942,55 @@ extern "C" {
             struct ggml_tensor  * tf,
             struct ggml_tensor  * td,
             struct ggml_tensor  * state);
+
+    // Kokoro-specific LSTM scan. Expects:
+    // input_gates: [4 * hidden, sequence]
+    // recurrent_weights: [hidden, 4 * hidden]
+    // recurrent_biases: [4 * hidden]
+    // h0/c0: [hidden]
+    // Returns [hidden, sequence] in chronological order.
+    GGML_API struct ggml_tensor * ggml_kokoro_lstm_scan(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * input_gates,
+            struct ggml_tensor  * recurrent_weights,
+            struct ggml_tensor  * recurrent_biases,
+            struct ggml_tensor  * h0,
+            struct ggml_tensor  * c0,
+            bool                  reversed);
+
+    // Kokoro-specific fused Conv1D. Expects:
+    // weight: [kernel, in_channels, out_channels]
+    // input: [input_length, in_channels, batch]
+    // Returns [output_length, out_channels, batch].
+    GGML_API struct ggml_tensor * ggml_kokoro_conv_1d(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * weight,
+            struct ggml_tensor  * input,
+            int                   s0,
+            int                   p0,
+            int                   d0);
+
+    // Kokoro-specific fused transpose + Snake1D activation. Expects:
+    // alpha: [1, channels] or [channels]
+    // input: [channels, length, batch]
+    // Returns [length, channels, batch].
+    GGML_API struct ggml_tensor * ggml_kokoro_snake_1d_t(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * alpha,
+            struct ggml_tensor  * input);
+
+    // Kokoro-specific fused AdaIN scale-shift + transpose + Snake1D activation.
+    // alpha: [1, channels] or [channels]
+    // input: [channels, length, batch]
+    // gamma: [channels] or [channels, 1]
+    // beta:  [channels] or [channels, 1]
+    // Returns [length, channels, batch].
+    GGML_API struct ggml_tensor * ggml_kokoro_adain_snake_1d_t(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * alpha,
+            struct ggml_tensor  * input,
+            struct ggml_tensor  * gamma,
+            struct ggml_tensor  * beta);
 
     // custom operators
 

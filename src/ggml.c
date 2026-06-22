@@ -924,6 +924,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "POOL_2D",
     "POOL_2D_BACK",
     "UPSCALE",
+    "UPSCALE_LINEAR",
     "PAD",
     "ARANGE",
     "TIMESTEP_EMBEDDING",
@@ -939,6 +940,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GET_REL_POS",
     "ADD_REL_POS",
     "RWKV_WKV6",
+    "KOKORO_LSTM_SCAN",
+    "KOKORO_CONV_1D",
+    "KOKORO_SNAKE_1D_T",
+    "KOKORO_ADAIN_SNAKE_1D_T",
 
     "UNARY",
 
@@ -956,9 +961,17 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "CROSS_ENTROPY_LOSS",
     "CROSS_ENTROPY_LOSS_BACK",
     "OPT_STEP_ADAMW",
+    "RECIPROCAL",
+    "ROUND",
+    "MOD",
+    "CUMSUM",
+    "STFT",
+    "AA_STFT",
+    "ISTFT",
+    "AA_ISTFT",
 };
 
-static_assert(GGML_OP_COUNT == 90, "GGML_OP_COUNT != 90");
+static_assert(GGML_OP_COUNT == 94, "GGML_OP_COUNT != 94");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1019,6 +1032,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "pool_2d(x)",
     "pool_2d_back(x)",
     "upscale(x)",
+    "upscale_linear(x)",
     "pad(x)",
     "arange(start, stop, step)",
     "timestep_embedding(timesteps, dim, max_period)",
@@ -1034,6 +1048,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "get_rel_pos(x)",
     "add_rel_pos(x)",
     "rwkv_wkv6(k, v, r, tf, td, s)",
+    "kokoro_lstm_scan(x, w, b, h0, c0)",
+    "kokoro_conv_1d(w, x)",
+    "kokoro_snake_1d_t(alpha, x)",
+    "kokoro_adain_snake_1d_t(alpha, x, gamma, beta)",
 
     "unary(x)",
 
@@ -1051,9 +1069,17 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "cross_entropy_loss(x,y)",
     "cross_entropy_loss_back(x,y)",
     "adamw(x)",
+    "1/x",
+    "round(x)",
+    "x%y",
+    "cumsum(x)",
+    "stft(x)",
+    "aa_stft(x)",
+    "istft(x)",
+    "aa_istft(x)",
 };
 
-static_assert(GGML_OP_COUNT == 90, "GGML_OP_COUNT != 90");
+static_assert(GGML_OP_COUNT == 94, "GGML_OP_COUNT != 94");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3921,7 +3947,7 @@ GGML_API struct ggml_tensor * ggml_conv_transpose_1d(
     GGML_ASSERT(a->ne[2] == b->ne[1]);
     GGML_ASSERT(a->ne[3] == 1);
 
-    GGML_ASSERT((p0 < s0 || p0 == 0) && s0 % p0 == 0);
+    GGML_ASSERT(p0 == 0 || (p0 < s0 && s0 % p0 == 0));
     GGML_ASSERT(d0 == 1);
     GGML_ASSERT(b->ne[1] % g0 == 0);
 
@@ -4718,6 +4744,134 @@ struct ggml_tensor * ggml_rwkv_wkv6(
     result->src[3] = tf;
     result->src[4] = td;
     result->src[5] = state;
+
+    return result;
+}
+
+// ggml_kokoro_lstm_scan
+
+struct ggml_tensor * ggml_kokoro_lstm_scan(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * input_gates,
+        struct ggml_tensor  * recurrent_weights,
+        struct ggml_tensor  * recurrent_biases,
+        struct ggml_tensor  * h0,
+        struct ggml_tensor  * c0,
+        bool                  reversed) {
+    GGML_ASSERT(input_gates->type == GGML_TYPE_F32);
+    GGML_ASSERT(recurrent_weights->type == GGML_TYPE_F32);
+    GGML_ASSERT(recurrent_biases->type == GGML_TYPE_F32);
+    GGML_ASSERT(h0->type == GGML_TYPE_F32);
+    GGML_ASSERT(c0->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(input_gates));
+    GGML_ASSERT(ggml_is_contiguous(recurrent_weights));
+    GGML_ASSERT(ggml_is_contiguous(recurrent_biases));
+    GGML_ASSERT(ggml_is_contiguous(h0));
+    GGML_ASSERT(ggml_is_contiguous(c0));
+
+    const int64_t hidden = h0->ne[0];
+    const int64_t sequence = input_gates->ne[1];
+    GGML_ASSERT(c0->ne[0] == hidden);
+    GGML_ASSERT(input_gates->ne[0] == 4 * hidden);
+    GGML_ASSERT(recurrent_weights->ne[0] == hidden);
+    GGML_ASSERT(recurrent_weights->ne[1] == 4 * hidden);
+    GGML_ASSERT(recurrent_biases->ne[0] == 4 * hidden);
+
+    const int64_t ne[2] = { hidden, sequence };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 2, ne);
+    ggml_set_op_params_i32(result, 0, reversed ? 1 : 0);
+
+    result->op     = GGML_OP_KOKORO_LSTM_SCAN;
+    result->src[0] = input_gates;
+    result->src[1] = recurrent_weights;
+    result->src[2] = recurrent_biases;
+    result->src[3] = h0;
+    result->src[4] = c0;
+
+    return result;
+}
+
+// ggml_kokoro_conv_1d
+
+struct ggml_tensor * ggml_kokoro_conv_1d(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * weight,
+        struct ggml_tensor  * input,
+        int                   s0,
+        int                   p0,
+        int                   d0) {
+    GGML_ASSERT(weight->type == GGML_TYPE_F32);
+    GGML_ASSERT(input->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(weight));
+    GGML_ASSERT(weight->ne[1] == input->ne[1]);
+    GGML_ASSERT(input->ne[3] == 1);
+
+    const int64_t output_length = ggml_calc_conv_output_size(input->ne[0], weight->ne[0], s0, p0, d0);
+    GGML_ASSERT(output_length > 0);
+
+    const int64_t ne[3] = { output_length, weight->ne[2], input->ne[2] };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 3, ne);
+
+    int32_t params[] = { s0, p0, d0 };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_KOKORO_CONV_1D;
+    result->src[0] = weight;
+    result->src[1] = input;
+
+    return result;
+}
+
+// ggml_kokoro_snake_1d_t
+
+struct ggml_tensor * ggml_kokoro_snake_1d_t(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * alpha,
+        struct ggml_tensor  * input) {
+    GGML_ASSERT(alpha->type == GGML_TYPE_F32);
+    GGML_ASSERT(input->type == GGML_TYPE_F32);
+    GGML_ASSERT(input->ne[3] == 1);
+
+    const int64_t channels = input->ne[0];
+    GGML_ASSERT(ggml_nelements(alpha) == 1 || alpha->ne[0] == channels || alpha->ne[1] == channels);
+
+    const int64_t ne[3] = { input->ne[1], channels, input->ne[2] };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 3, ne);
+
+    result->op     = GGML_OP_KOKORO_SNAKE_1D_T;
+    result->src[0] = alpha;
+    result->src[1] = input;
+
+    return result;
+}
+
+// ggml_kokoro_adain_snake_1d_t
+
+struct ggml_tensor * ggml_kokoro_adain_snake_1d_t(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * alpha,
+        struct ggml_tensor  * input,
+        struct ggml_tensor  * gamma,
+        struct ggml_tensor  * beta) {
+    GGML_ASSERT(alpha->type == GGML_TYPE_F32);
+    GGML_ASSERT(input->type == GGML_TYPE_F32);
+    GGML_ASSERT(gamma->type == GGML_TYPE_F32);
+    GGML_ASSERT(beta->type == GGML_TYPE_F32);
+    GGML_ASSERT(input->ne[3] == 1);
+
+    const int64_t channels = input->ne[0];
+    GGML_ASSERT(ggml_nelements(alpha) == 1 || alpha->ne[0] == channels || alpha->ne[1] == channels);
+    GGML_ASSERT(ggml_nelements(gamma) == 1 || gamma->ne[0] == channels || gamma->ne[1] == channels);
+    GGML_ASSERT(ggml_nelements(beta) == 1 || beta->ne[0] == channels || beta->ne[1] == channels);
+
+    const int64_t ne[3] = { input->ne[1], channels, input->ne[2] };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 3, ne);
+
+    result->op     = GGML_OP_KOKORO_ADAIN_SNAKE_1D_T;
+    result->src[0] = alpha;
+    result->src[1] = input;
+    result->src[2] = gamma;
+    result->src[3] = beta;
 
     return result;
 }

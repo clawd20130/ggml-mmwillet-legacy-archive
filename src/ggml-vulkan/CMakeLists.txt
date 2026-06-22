@@ -67,7 +67,7 @@ if (Vulkan_FOUND)
             --target-cpp ${_ggml_vk_source}
             --no-clean
 
-        DEPENDS ${_ggml_vk_shader_deps}
+        DEPENDS vulkan-shaders-gen ${_ggml_vk_shader_deps}
         COMMENT "Generate vulkan shaders"
     )
 

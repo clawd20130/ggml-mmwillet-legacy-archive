@@ -8740,28 +8740,25 @@ static void ggml_compute_forward_istft_f32(
             float * mdst_data = (float *)((char *) src0->data + i1*nb01 + b*nb02);
             float * phdst_data = (float *)((char *) src0->data + i1*nb01 + nb03 + b*nb02);
             float * tgt_data = (float *)((char *) dst->data + b*nb1);
-            if (from_abs_and_angle || onesided) {
-                for (int i = 0; i < n_fft; i++) {
-                    int index = i;
-                    float multiplier = 1.0f;
-                    if (onesided && i >= half + 1) {
-                        index = n_fft - i;
-                        multiplier = -1.0f; 
-                    }
-                    float k = phdst_data[index];
-                    float m = mdst_data[index];
-                    float ph = m;
-                    if (from_abs_and_angle) {
-                        m *= cosf(k);
-                        ph *= multiplier * sinf(k);
-                    } 
-                    phm_buffer[i] = m;
-                    phm_buffer[i+n_fft] = ph;
+            for (int i = 0; i < n_fft; i++) {
+                int index = i;
+                float multiplier = 1.0f;
+                if (onesided && i >= half + 1) {
+                    index = n_fft - i;
+                    multiplier = -1.0f;
                 }
-                radix2_ifft(phm_buffer, phm_buffer + n_fft, buffer, tgt_data, (float*) window->data, n_fft, 1, min_spt, max_spt, i1*hop, half);
-            } else {
-                radix2_ifft(mdst_data, phdst_data, buffer, tgt_data, (float*) window->data, n_fft, 1, min_spt, max_spt, i1*hop, half);
+                float real = mdst_data[index];
+                float imag = phdst_data[index] * multiplier;
+                if (from_abs_and_angle) {
+                    const float magnitude = mdst_data[index];
+                    const float phase = phdst_data[index];
+                    real = magnitude * cosf(phase);
+                    imag = magnitude * multiplier * sinf(phase);
+                }
+                phm_buffer[i] = real;
+                phm_buffer[i+n_fft] = imag;
             }
+            radix2_ifft(phm_buffer, phm_buffer + n_fft, buffer, tgt_data, (float*) window->data, n_fft, 1, min_spt, max_spt, i1*hop, half);
             // it should be noted that we don't remove any window applied via stft as that is better performed by a tensor multiplication op
         }
     }
@@ -10939,7 +10936,7 @@ static void ggml_compute_forward_upscale_linear_f32(
     const int64_t hsf = (int64_t) hsf0;
 
     for (int64_t i3 = 0; i3 < ne3; i3++) {
-        for (int64_t i2 = 0; i2 < ne2; i2 += nth) {
+        for (int64_t i2 = 0; i2 < ne2; i2++) {
             for (int64_t i1 = 0; i1 < ne1; i1++) {
                 float * y = (float *)((char *)dst->data + i1*nb1 + i2*nb2 + i3*nb3);
                 for (int64_t i0 = ir0; i0 < ir1; i0++) {
@@ -12452,6 +12449,283 @@ static void ggml_compute_forward_rwkv_wkv6(
     }
 }
 
+// ggml_compute_forward_kokoro_lstm_scan
+
+static inline float ggml_kokoro_lstm_sigmoid(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+static void ggml_compute_forward_kokoro_lstm_scan_f32(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+
+    const struct ggml_tensor * input_gates       = dst->src[0];
+    const struct ggml_tensor * recurrent_weights = dst->src[1];
+    const struct ggml_tensor * recurrent_biases  = dst->src[2];
+    const struct ggml_tensor * h0                = dst->src[3];
+    const struct ggml_tensor * c0                = dst->src[4];
+
+    GGML_ASSERT(input_gates->type == GGML_TYPE_F32);
+    GGML_ASSERT(recurrent_weights->type == GGML_TYPE_F32);
+    GGML_ASSERT(recurrent_biases->type == GGML_TYPE_F32);
+    GGML_ASSERT(h0->type == GGML_TYPE_F32);
+    GGML_ASSERT(c0->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+
+    const int64_t hidden = h0->ne[0];
+    const int64_t sequence = input_gates->ne[1];
+    const bool reversed = ggml_get_op_params_i32(dst, 0) != 0;
+
+    const char * input_data = (const char *) input_gates->data;
+    const char * weight_data = (const char *) recurrent_weights->data;
+    const char * bias_data = (const char *) recurrent_biases->data;
+    float * dst_data = (float *) dst->data;
+
+    float * h = (float *) params->wdata;
+    float * c = h + hidden;
+    float * next_h = c + hidden;
+    float * next_c = next_h + hidden;
+
+    memcpy(h, h0->data, hidden * sizeof(float));
+    memcpy(c, c0->data, hidden * sizeof(float));
+
+    for (int64_t step = 0; step < sequence; ++step) {
+        const int64_t t = reversed ? (sequence - 1 - step) : step;
+
+        for (int64_t j = 0; j < hidden; ++j) {
+            float gate_values[4];
+            for (int gate = 0; gate < 4; ++gate) {
+                const int64_t row = gate * hidden + j;
+                float value = *(const float *)(input_data + row * input_gates->nb[0] + t * input_gates->nb[1]);
+                value += *(const float *)(bias_data + row * recurrent_biases->nb[0]);
+                for (int64_t k = 0; k < hidden; ++k) {
+                    const float w = *(const float *)(weight_data + k * recurrent_weights->nb[0] + row * recurrent_weights->nb[1]);
+                    value += w * h[k];
+                }
+                gate_values[gate] = value;
+            }
+
+            const float i = ggml_kokoro_lstm_sigmoid(gate_values[0]);
+            const float f = ggml_kokoro_lstm_sigmoid(gate_values[1]);
+            const float g = tanhf(gate_values[2]);
+            const float o = ggml_kokoro_lstm_sigmoid(gate_values[3]);
+            const float c_val = f * c[j] + i * g;
+            next_c[j] = c_val;
+            next_h[j] = tanhf(c_val) * o;
+        }
+
+        for (int64_t j = 0; j < hidden; ++j) {
+            h[j] = next_h[j];
+            c[j] = next_c[j];
+            *(float *)((char *) dst_data + j * dst->nb[0] + t * dst->nb[1]) = h[j];
+        }
+    }
+}
+
+static void ggml_compute_forward_kokoro_lstm_scan(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+    switch (dst->src[0]->type) {
+        case GGML_TYPE_F32:
+            {
+                ggml_compute_forward_kokoro_lstm_scan_f32(params, dst);
+            } break;
+        default:
+            {
+                GGML_ABORT("fatal error");
+            }
+    }
+}
+
+// ggml_compute_forward_kokoro_conv_1d
+
+static void ggml_compute_forward_kokoro_conv_1d_f32(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+    const struct ggml_tensor * weight = dst->src[0];
+    const struct ggml_tensor * input  = dst->src[1];
+
+    GGML_ASSERT(weight->type == GGML_TYPE_F32);
+    GGML_ASSERT(input->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+
+    const int64_t output_length = dst->ne[0];
+    const int64_t out_channels  = dst->ne[1];
+    const int64_t batch         = dst->ne[2];
+    const int64_t kernel        = weight->ne[0];
+    const int64_t in_channels   = weight->ne[1];
+    const int64_t input_length  = input->ne[0];
+
+    const int32_t s0 = ggml_get_op_params_i32(dst, 0);
+    const int32_t p0 = ggml_get_op_params_i32(dst, 1);
+    const int32_t d0 = ggml_get_op_params_i32(dst, 2);
+
+    const int64_t rows = output_length * batch;
+    const int64_t total = rows * out_channels;
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    for (int64_t idx = ith; idx < total; idx += nth) {
+        const int64_t row = idx % rows;
+        const int64_t oc  = idx / rows;
+        const int64_t ow  = row % output_length;
+        const int64_t n   = row / output_length;
+
+        float sum = 0.0f;
+        for (int64_t ic = 0; ic < in_channels; ++ic) {
+            for (int64_t kw = 0; kw < kernel; ++kw) {
+                const int64_t iw = ow * s0 + kw * d0 - p0;
+                if (iw < 0 || iw >= input_length) {
+                    continue;
+                }
+
+                const float w = *(const float *)((const char *)weight->data + kw * weight->nb[0] + ic * weight->nb[1] + oc * weight->nb[2]);
+                const float x = *(const float *)((const char *)input->data + iw * input->nb[0] + ic * input->nb[1] + n * input->nb[2]);
+                sum += w * x;
+            }
+        }
+
+        ((float *)dst->data)[row + oc * rows] = sum;
+    }
+}
+
+static void ggml_compute_forward_kokoro_conv_1d(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+    switch (dst->src[0]->type) {
+        case GGML_TYPE_F32:
+            {
+                ggml_compute_forward_kokoro_conv_1d_f32(params, dst);
+            } break;
+        default:
+            {
+                GGML_ABORT("fatal error");
+            }
+    }
+}
+
+// ggml_compute_forward_kokoro_snake_1d_t
+
+static float ggml_kokoro_snake_alpha(const struct ggml_tensor * alpha, int64_t channel) {
+    if (ggml_nelements(alpha) == 1) {
+        return *(const float *) alpha->data;
+    }
+    if (alpha->ne[0] > channel) {
+        return *(const float *)((const char *)alpha->data + channel * alpha->nb[0]);
+    }
+    GGML_ASSERT(alpha->ne[1] > channel);
+    return *(const float *)((const char *)alpha->data + channel * alpha->nb[1]);
+}
+
+static void ggml_compute_forward_kokoro_snake_1d_t_f32(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+    const struct ggml_tensor * alpha = dst->src[0];
+    const struct ggml_tensor * input = dst->src[1];
+
+    GGML_ASSERT(alpha->type == GGML_TYPE_F32);
+    GGML_ASSERT(input->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+
+    const int64_t length = dst->ne[0];
+    const int64_t channels = dst->ne[1];
+    const int64_t batch = dst->ne[2];
+    const int64_t total = length * channels * batch;
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    for (int64_t idx = ith; idx < total; idx += nth) {
+        const int64_t l = idx % length;
+        const int64_t c = (idx / length) % channels;
+        const int64_t n = idx / (length * channels);
+
+        const float x = *(const float *)((const char *)input->data + c * input->nb[0] + l * input->nb[1] + n * input->nb[2]);
+        const float a = ggml_kokoro_snake_alpha(alpha, c);
+        const float s = sinf(x * a);
+        ((float *)dst->data)[idx] = x + s * s / a;
+    }
+}
+
+static void ggml_compute_forward_kokoro_snake_1d_t(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+    switch (dst->src[0]->type) {
+        case GGML_TYPE_F32:
+            {
+                ggml_compute_forward_kokoro_snake_1d_t_f32(params, dst);
+            } break;
+        default:
+            {
+                GGML_ABORT("fatal error");
+            }
+    }
+}
+
+// ggml_compute_forward_kokoro_adain_snake_1d_t
+
+static float ggml_kokoro_channel_param(const struct ggml_tensor * param, int64_t channel) {
+    if (ggml_nelements(param) == 1) {
+        return *(const float *) param->data;
+    }
+    if (param->ne[0] > channel) {
+        return *(const float *)((const char *)param->data + channel * param->nb[0]);
+    }
+    GGML_ASSERT(param->ne[1] > channel);
+    return *(const float *)((const char *)param->data + channel * param->nb[1]);
+}
+
+static void ggml_compute_forward_kokoro_adain_snake_1d_t_f32(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+    const struct ggml_tensor * alpha = dst->src[0];
+    const struct ggml_tensor * input = dst->src[1];
+    const struct ggml_tensor * gamma = dst->src[2];
+    const struct ggml_tensor * beta  = dst->src[3];
+
+    GGML_ASSERT(alpha->type == GGML_TYPE_F32);
+    GGML_ASSERT(input->type == GGML_TYPE_F32);
+    GGML_ASSERT(gamma->type == GGML_TYPE_F32);
+    GGML_ASSERT(beta->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+
+    const int64_t length = dst->ne[0];
+    const int64_t channels = dst->ne[1];
+    const int64_t batch = dst->ne[2];
+    const int64_t total = length * channels * batch;
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    for (int64_t idx = ith; idx < total; idx += nth) {
+        const int64_t l = idx % length;
+        const int64_t c = (idx / length) % channels;
+        const int64_t n = idx / (length * channels);
+
+        const float in = *(const float *)((const char *)input->data + c * input->nb[0] + l * input->nb[1] + n * input->nb[2]);
+        const float x = in + in * ggml_kokoro_channel_param(gamma, c) + ggml_kokoro_channel_param(beta, c);
+        const float a = ggml_kokoro_channel_param(alpha, c);
+        const float s = sinf(x * a);
+        ((float *)dst->data)[idx] = x + s * s / a;
+    }
+}
+
+static void ggml_compute_forward_kokoro_adain_snake_1d_t(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+    switch (dst->src[0]->type) {
+        case GGML_TYPE_F32:
+            {
+                ggml_compute_forward_kokoro_adain_snake_1d_t_f32(params, dst);
+            } break;
+        default:
+            {
+                GGML_ABORT("fatal error");
+            }
+    }
+}
+
 // ggml_compute_forward_map_unary
 
 static void ggml_compute_forward_map_unary_f32(
@@ -13230,6 +13504,22 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_rwkv_wkv6(params, tensor);
             } break;
+        case GGML_OP_KOKORO_LSTM_SCAN:
+            {
+                ggml_compute_forward_kokoro_lstm_scan(params, tensor);
+            } break;
+        case GGML_OP_KOKORO_CONV_1D:
+            {
+                ggml_compute_forward_kokoro_conv_1d(params, tensor);
+            } break;
+        case GGML_OP_KOKORO_SNAKE_1D_T:
+            {
+                ggml_compute_forward_kokoro_snake_1d_t(params, tensor);
+            } break;
+        case GGML_OP_KOKORO_ADAIN_SNAKE_1D_T:
+            {
+                ggml_compute_forward_kokoro_adain_snake_1d_t(params, tensor);
+            } break;
         case GGML_OP_MAP_UNARY:
             {
                 ggml_unary_op_f32_t fun;
@@ -13539,6 +13829,13 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_WIN_UNPART:
         case GGML_OP_GET_REL_POS:
         case GGML_OP_RWKV_WKV6:
+        case GGML_OP_KOKORO_CONV_1D:
+        case GGML_OP_KOKORO_SNAKE_1D_T:
+        case GGML_OP_KOKORO_ADAIN_SNAKE_1D_T:
+            {
+                n_tasks = n_threads;
+            } break;
+        case GGML_OP_KOKORO_LSTM_SCAN:
         case GGML_OP_MAP_UNARY:
         case GGML_OP_MAP_BINARY:
         case GGML_OP_MAP_CUSTOM1_F32:
@@ -14038,6 +14335,22 @@ struct ggml_cplan ggml_graph_plan(
                     // In order to support one sided reflective padding and complex conversions we need two extra n_fft sized buffers 
                     // to prepare magnitude and phase for inverted FFTs.
                     cur = ggml_type_size(node->type)*(n_tasks + node->ne[0] * n_tasks * 4);
+                } break;
+            case GGML_OP_KOKORO_LSTM_SCAN:
+                {
+                    cur = sizeof(float) * node->ne[0] * 4;
+                } break;
+            case GGML_OP_KOKORO_CONV_1D:
+                {
+                    cur = 0;
+                } break;
+            case GGML_OP_KOKORO_SNAKE_1D_T:
+                {
+                    cur = 0;
+                } break;
+            case GGML_OP_KOKORO_ADAIN_SNAKE_1D_T:
+                {
+                    cur = 0;
                 } break;
             case GGML_OP_CROSS_ENTROPY_LOSS:
                 {
